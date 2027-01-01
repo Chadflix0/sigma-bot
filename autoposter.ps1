@@ -1,69 +1,130 @@
-# Sigma AutoPoster - checks a YouTube RSS feed and posts new videos to Discord
-# Runs on GitHub Actions every 5 minutes. Config comes from environment variables.
-param([switch]$InitOnly, [switch]$TestPost)
-$ErrorActionPreference = 'Stop'
-$dir = $PSScriptRoot
-$token = $env:DISCORD_TOKEN
-$feedUrl = $env:YT_FEED_URL
-$postChannelId = $env:POST_CHANNEL_ID
-$roleId = $env:ROLE_ID
-$channelName = $env:CHANNEL_NAME
-$channelUrl = $env:CHANNEL_URL
-$statePath = Join-Path $dir 'state-autoposter.json'
-$state = if (Test-Path $statePath) { Get-Content $statePath -Raw | ConvertFrom-Json } else { [PSCustomObject]@{ seen = @() } }
-$H = @{ Authorization = "Bot $token"; 'User-Agent' = 'DiscordBot (https://example.com, 1.0)'; Accept = 'application/json' }
+# Checks a YouTube RSS feed and posts new videos to a Discord channel via REST API.
+# Configured through environment variables (see README.md).
+param(
+    [switch]$InitOnly,
+    [switch]$TestPost
+)
 
-function Send-Video([string]$vid, [string]$title, [string]$pub) {
-    $body = @{
-        content = "<@&$roleId> :clapper: **New video just dropped!**"
-        embeds  = @(@{
-            title     = $title
-            url       = "https://www.youtube.com/watch?v=$vid"
-            color     = 15844367
-            timestamp = $pub
-            author    = @{ name = $channelName; url = $channelUrl }
-            thumbnail = @{ url = "https://i.ytimg.com/vi/$vid/hqdefault.jpg" }
-            footer    = @{ text = $channelName }
-        })
-    } | ConvertTo-Json -Depth 6
-    Invoke-RestMethod -Method Post -Uri "https://discord.com/api/v10/channels/$postChannelId/messages" -Headers $H -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
+$ErrorActionPreference = 'Stop'
+
+function Get-RequiredEnv([string]$Name) {
+    $value = [Environment]::GetEnvironmentVariable($Name)
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        throw "Missing required environment variable: $Name"
+    }
+    return $value.Trim()
 }
 
-function Get-Feed {
-    $raw = (Invoke-WebRequest -Uri $feedUrl -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } -UseBasicParsing -TimeoutSec 25).Content
-    [regex]::Matches($raw, '<entry>.*?</entry>', 'Singleline') | ForEach-Object {
-        [PSCustomObject]@{
-            vid   = [regex]::Match($_.Value, '<yt:videoId>([^<]+)').Groups[1].Value
-            title = [System.Net.WebUtility]::HtmlDecode([regex]::Match($_.Value, '<title>([^<]+)').Groups[1].Value)
-            pub   = [regex]::Match($_.Value, '<published>([^<]+)').Groups[1].Value
+$token = Get-RequiredEnv 'DISCORD_TOKEN'
+$postChannelId = Get-RequiredEnv 'POST_CHANNEL_ID'
+$channelName = Get-RequiredEnv 'CHANNEL_NAME'
+$feedUrl = if (-not $TestPost) { Get-RequiredEnv 'YT_FEED_URL' } else { $env:YT_FEED_URL }
+$roleId = if ($env:ROLE_ID) { $env:ROLE_ID.Trim() } else { '' }
+$channelUrl = if ($env:CHANNEL_URL) { $env:CHANNEL_URL.Trim() } else { '' }
+$messageText = if (-not [string]::IsNullOrWhiteSpace($env:MESSAGE_TEXT)) { $env:MESSAGE_TEXT.Trim() } else { ':clapper: **New video just dropped!**' }
+$embedColor = 15844367
+if (-not [string]::IsNullOrWhiteSpace($env:EMBED_COLOR)) {
+    $parsedColor = 0
+    if ([int]::TryParse($env:EMBED_COLOR.Trim(), [ref]$parsedColor)) {
+        $embedColor = $parsedColor
+    } else {
+        throw "Invalid EMBED_COLOR '$($env:EMBED_COLOR)'. Use a decimal integer (for example: 15844367)."
+    }
+}
+
+$statePath = Join-Path $PSScriptRoot 'state-autoposter.json'
+$seen = @()
+if (Test-Path $statePath) {
+    $rawState = Get-Content $statePath -Raw
+    if (-not [string]::IsNullOrWhiteSpace($rawState)) {
+        $parsedState = $rawState | ConvertFrom-Json
+        if ($null -ne $parsedState.seen) {
+            $seen = @($parsedState.seen | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         }
     }
 }
 
+$headers = @{
+    Authorization = "Bot $token"
+    'User-Agent'  = 'DiscordBot (https://github.com/Chadflix0/sigma-bot, 1.0)'
+    Accept        = 'application/json'
+}
+
+function Send-Video([string]$VideoId, [string]$Title, [string]$PublishedAt) {
+    $content = if ($roleId) { "<@&$roleId> $messageText" } else { $messageText }
+    $author = @{ name = $channelName }
+    if ($channelUrl) { $author.url = $channelUrl }
+
+    $embed = @{
+        title     = $Title
+        url       = "https://www.youtube.com/watch?v=$VideoId"
+        color     = $embedColor
+        timestamp = $PublishedAt
+        author    = $author
+        thumbnail = @{ url = "https://i.ytimg.com/vi/$VideoId/hqdefault.jpg" }
+        footer    = @{ text = $channelName }
+    }
+
+    $body = @{
+        content = $content
+        embeds  = @($embed)
+    } | ConvertTo-Json -Depth 6
+
+    $uri = "https://discord.com/api/v10/channels/$postChannelId/messages"
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+    Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/json' -Body $bytes | Out-Null
+}
+
+function Get-Feed {
+    $raw = (Invoke-WebRequest -Uri $feedUrl -Headers @{ 'User-Agent' = 'sigma-bot/1.0' } -UseBasicParsing -TimeoutSec 25).Content
+    $entries = [regex]::Matches($raw, '<entry>.*?</entry>', 'Singleline')
+    foreach ($entry in $entries) {
+        $vid = [regex]::Match($entry.Value, '<yt:videoId>([^<]+)').Groups[1].Value.Trim()
+        if ([string]::IsNullOrWhiteSpace($vid)) { continue }
+        $title = [System.Net.WebUtility]::HtmlDecode([regex]::Match($entry.Value, '<title>([^<]+)').Groups[1].Value).Trim()
+        $pub = [regex]::Match($entry.Value, '<published>([^<]+)').Groups[1].Value.Trim()
+        [PSCustomObject]@{
+            vid   = $vid
+            title = $title
+            pub   = $pub
+        }
+    }
+}
+
+function Save-State([string[]]$Ids) {
+    $payload = [PSCustomObject]@{ seen = @($Ids | Select-Object -Last 100) }
+    $payload | ConvertTo-Json | Set-Content -Path $statePath -Encoding UTF8
+}
+
 if ($TestPost) {
-    Send-Video 'dQw4w9WgXcQ' '[TEST] This is what a video announcement will look like' (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    Send-Video 'dQw4w9WgXcQ' '[TEST] Sample video announcement' $now
     Write-Output 'TEST POST SENT'
     exit
 }
 
 $videos = @(Get-Feed)
-if (-not $videos) { Write-Output 'WARN: feed returned no entries'; exit }
-
-if ($InitOnly) {
-    $state.seen = @($videos | ForEach-Object { $_.vid })
-    $state | ConvertTo-Json | Set-Content $statePath -Encoding UTF8
-    Write-Output "INIT: marked $($state.seen.Count) existing videos as seen (nothing posted)"
+if ($videos.Count -eq 0) {
+    Write-Output 'WARN: feed returned no entries'
     exit
 }
 
-$new = @($videos | Where-Object { $state.seen -notcontains $_.vid })
-foreach ($v in $new) {
-    Send-Video $v.vid $v.title $v.pub
+if ($InitOnly) {
+    Save-State @($videos | ForEach-Object { $_.vid })
+    Write-Output "INIT: marked $($videos.Count) existing videos as seen (nothing posted)"
+    exit
+}
+
+$newVideos = @($videos | Where-Object { $seen -notcontains $_.vid })
+foreach ($video in $newVideos) {
+    Send-Video $video.vid $video.title $video.pub
     Start-Sleep -Milliseconds 700
-    Write-Output "POSTED: $($v.vid) - $($v.title)"
+    Write-Output "POSTED: $($video.vid) - $($video.title)"
 }
-if ($new.Count -gt 0) {
-    $state.seen = @(@($state.seen) + @($new | ForEach-Object { $_.vid })) | Select-Object -Last 100
-    $state | ConvertTo-Json | Set-Content $statePath -Encoding UTF8
+
+if ($newVideos.Count -gt 0) {
+    $updated = @($seen) + @($newVideos | ForEach-Object { $_.vid })
+    Save-State $updated
 }
-Write-Output "check done: $($new.Count) new"
+
+Write-Output "check done: $($newVideos.Count) new"
