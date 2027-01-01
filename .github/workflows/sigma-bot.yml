@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: sigma-bot-run
@@ -16,21 +15,23 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
-      - name: Autoposter - check YouTube feed
+      - name: Check YouTube feed and post new videos
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          YT_FEED_URL: https://www.youtube.com/feeds/videos.xml?channel_id=UCiHatmUhoKP9JQ2TksNlHtg
-          POST_CHANNEL_ID: '1546203254529200209'
-          ROLE_ID: '1546212060046696578'
-          CHANNEL_NAME: realchadflix
-          CHANNEL_URL: https://www.youtube.com/@realchadflix
+          YT_FEED_URL: ${{ vars.YT_FEED_URL }}
+          POST_CHANNEL_ID: ${{ vars.POST_CHANNEL_ID }}
+          CHANNEL_NAME: ${{ vars.CHANNEL_NAME }}
+          CHANNEL_URL: ${{ vars.CHANNEL_URL }}
+          ROLE_ID: ${{ vars.ROLE_ID }}
+          MESSAGE_TEXT: ${{ vars.MESSAGE_TEXT }}
+          EMBED_COLOR: ${{ vars.EMBED_COLOR }}
         run: pwsh -NoProfile -File ./autoposter.ps1
 
-      - name: Commit state memory
+      - name: Commit updated state
         if: ${{ always() }}
         run: |
           git config user.name "sigma-bot[bot]"
@@ -40,11 +41,6 @@ jobs:
             echo "no state change"
           else
             git commit -m "state update"
+            git pull --rebase origin main
             git push
           fi
-
-      - name: Re-arm next run (self-chaining)
-        if: ${{ always() }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh workflow run sigma-bot.yml --ref main
